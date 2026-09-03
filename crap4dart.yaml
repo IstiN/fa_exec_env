@@ -1,0 +1,25 @@
+# crap4dart configuration — RATCHET: the CRAP threshold is pinned at the
+# harness's current worst (12.0); pushes may only make the codebase BETTER.
+# https://github.com/IstiN/crap4dart
+
+sources: [lib, bin]
+
+exclude:
+  - '**.g.dart'
+  - '**.freezed.dart'
+  - '**.mocks.dart'
+  - 'build/**'
+  - 'vendor/**'
+
+crap:
+  enabled: true
+  # Matches the harness ratchet the code was extracted from (max CRAP
+  # 12.00 at extraction). Only down from here.
+  threshold: 12.0
+
+coverage:
+  # scripts/pre-commit regenerates this (dart test --coverage) right
+  # before the CRAP step runs.
+  lcov_path: coverage/lcov.info
+  required: true
+  branch_coverage: true

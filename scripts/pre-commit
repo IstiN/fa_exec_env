@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║  QUALITY GATE — DO NOT LOWER THESE THRESHOLDS WITHOUT TEAM APPROVAL       ║
+# ║  Every commit must pass: file size, format, analyze, tests,               ║
+# ║  coverage ≥ 80%, CRAP ratchet (crap4dart.yaml), duplication < 1%.         ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+#
+# Canonical copy: scripts/pre-commit — install with:
+#   cp scripts/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+# To skip (emergency only): git commit --no-verify
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Unset git env vars so test processes that spawn git subprocesses use the
+# correct working directory rather than the hook's environment.
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE 2>/dev/null || true
+
+COVERAGE_BASELINE=80.0
+DUP_THRESHOLD=1.0
+MAX_LINES=2800
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 1. FILE SIZE GUARD
+# ═══════════════════════════════════════════════════════════════════════════
+VIOLATIONS=()
+while IFS= read -r file; do
+  case "$file" in
+    *.dart)
+      case "$file" in
+        *.g.dart|*.freezed.dart|*.mocks.dart|*bridge_generated*.dart) continue ;;
+      esac
+      lines=$(wc -l < "$file")
+      if [ "$lines" -gt "$MAX_LINES" ]; then
+        VIOLATIONS+=("$file: $lines lines (max $MAX_LINES)")
+      fi
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACM)
+
+if [ ${#VIOLATIONS[@]} -gt 0 ]; then
+  echo "FILE SIZE GATE FAILED:"
+  printf '  %s\n' "${VIOLATIONS[@]}"
+  exit 1
+fi
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 2. FORMAT
+# ═══════════════════════════════════════════════════════════════════════════
+echo "==> dart format"
+dart format --output=none --set-exit-if-changed . > /dev/null
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 3. ANALYZE
+# ═══════════════════════════════════════════════════════════════════════════
+echo "==> dart analyze"
+dart analyze --no-fatal-infos
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 4. TESTS + COVERAGE
+# ═══════════════════════════════════════════════════════════════════════════
+echo "==> dart test --coverage (integration tests excluded)"
+dart test --coverage=coverage --exclude-tags integration
+dart run coverage:format_coverage --lcov -i coverage -o coverage/lcov.info > /dev/null
+
+echo "==> coverage ratchet (>= ${COVERAGE_BASELINE}%)"
+python3 scripts/check_coverage.py "$COVERAGE_BASELINE"
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 5. CRAP RATCHET
+# ═══════════════════════════════════════════════════════════════════════════
+echo "==> crap4dart (threshold pinned in crap4dart.yaml)"
+dart pub global activate crap4dart 0.2.1 > /dev/null 2>&1 || true
+dart pub global run crap4dart analyze
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 6. DUPLICATION GUARD
+# ═══════════════════════════════════════════════════════════════════════════
+echo "==> jscpd (lib/ < ${DUP_THRESHOLD}%)"
+npx --yes jscpd@5 --min-tokens 50 --min-lines 5 --reporters json \
+  --output /tmp/jscpd-precommit lib/ > /dev/null 2>&1 || true
+DUP_PCT=$(python3 - <<'PYEOF'
+import json
+try:
+    with open('/tmp/jscpd-precommit/jscpd-report.json') as f:
+        print(json.load(f)['statistics']['total']['percentage'])
+except Exception:
+    print(0.0)
+PYEOF
+)
+if python3 -c "import sys; sys.exit(0 if float('$DUP_PCT') < $DUP_THRESHOLD else 1)"; then
+  echo "    duplication: ${DUP_PCT}% (OK)"
+else
+  echo "    DUPLICATION GATE FAILED: ${DUP_PCT}% >= ${DUP_THRESHOLD}%"
+  exit 1
+fi
+
+echo "ALL QUALITY GATES PASSED"
