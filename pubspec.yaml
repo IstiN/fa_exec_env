@@ -1,5 +1,6 @@
 name: fa_exec_env
-description: fa execution-environment foundation: ExecutionEnv portability boundary, CancelToken, sealed exceptions (pure Dart core, io.dart entrypoint).
+description: >-
+  fa execution-environment foundation - ExecutionEnv portability boundary, CancelToken, sealed exceptions (pure Dart core, io.dart entrypoint).
 version: 0.0.1-dev.1
 homepage: https://github.com/IstiN/fa_exec_env
 
