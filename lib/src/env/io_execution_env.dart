@@ -14,18 +14,29 @@ import 'dart:typed_data';
 import '../cancel_token.dart';
 import 'bash_guard_io.dart';
 import 'execution_env.dart';
+// Issue #2415: dart:ffi does not compile on ANY web flavor (pure dart2js
+// AND flutter web, whose stubbed dart:io still makes dart.library.io
+// true here) — gate on dart.library.ffi, false on both webs.
+import 'fd_limit_stub.dart' if (dart.library.ffi) 'fd_limit_io.dart';
 import 'free_space_io.dart';
 import 'job_log_ceiling.dart';
 import 'job_log_redaction.dart';
+import 'shell_identity_io.dart';
 // Same dart:io subgraph — the survivor-scan `ps` probes (issue #2201).
 import 'process_probe_io.dart';
 import 'shell_delegation.dart';
+
+typedef ResultDirectoryPair = (Result<Process, ExecutionError>, Directory?);
+typedef StringListPair = (String, List<String>);
 
 FileError _toFileError(Object error, String path) {
   if (error is FileError) return error;
   if (error is PathExistsException) {
     return FileError(
-      FileErrorCode.unknown,
+      // Occupancy is a CODED outcome, not unknown (issue #2355): the
+      // manifest-lock coordinator reads the code to retry a rival's
+      // release-in-window instead of surfacing it as an fs failure.
+      FileErrorCode.exists,
       '${error.message}${_osErrorDetail(error.osError)}',
       path: path,
       cause: error,
@@ -84,6 +95,26 @@ FileError _fromFileSystemException(FileSystemException error, String path) {
         cause: error,
       );
     }
+    // EEXIST on POSIX (17); ERROR_ALREADY_EXISTS (183) on Windows.
+    // Issue #2355: DEFENSIVE belt, per the captured hostile-leg
+    // evidence. Current dart:io SDKs map EEXIST 17 / 80·183 to
+    // PathExistsException in FileSystemException._fromOSError, so the
+    // typed branch above is the live path; this plain-variant branch
+    // exists so an SDK/platform variance that delivers the throw
+    // untyped can never again lose pathExistsAtFailure — the manifest
+    // lock coordinator would surface a rival's release-in-window as
+    // an fs failure instead of retrying. No test reaches it through
+    // dart:io by construction (the typed branch wins); the mapping
+    // pin pins the contract the coordinator needs, not this branch.
+    if (osError.errorCode == 17 || osError.errorCode == 183) {
+      return FileError(
+        FileErrorCode.exists,
+        '${error.message}$detail',
+        path: path,
+        cause: error,
+        pathExistsAtFailure: true,
+      );
+    }
   }
   return FileError(
     FileErrorCode.unknown,
@@ -110,7 +141,12 @@ final class LocalFileSystem
   final String cwd;
 
   String _resolve(String path) {
-    if (path.startsWith('/') || RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(path)) {
+    // Windows-absolute forms: drive paths (`D:/x`, bare `D:`) always, and
+    // UNC (`\\host/share`) on Windows only — on POSIX a backslash is a
+    // legal filename character and must stay relative (gh-2536 round 2).
+    final driveForm = RegExp(r'^[a-zA-Z]:').hasMatch(path);
+    final uncForm = Platform.isWindows && path.startsWith(r'\');
+    if (path.startsWith('/') || driveForm || uncForm) {
       return path;
     }
     return '$cwd/$path';
@@ -187,6 +223,7 @@ final class LocalFileSystem
   }) async {
     if (maxLines != null && maxLines <= 0) return const Ok([]);
     final resolved = _resolve(path);
+    if (maxLines != null) return _readTextLinesBounded(resolved, maxLines);
     try {
       final lines = <String>[];
       final stream = File(
@@ -199,6 +236,57 @@ final class LocalFileSystem
       return Ok(lines);
     } on Object catch (error) {
       return Err(_toFileError(error, resolved));
+    }
+  }
+
+  /// Chunk size of a bounded header read.
+  static const _boundedReadChunkBytes = 64 * 1024;
+
+  /// A bounded read never scans more than this for its lines: a session
+  /// header line is a few hundred bytes; a single line past 4 MiB is
+  /// not a header, and the partial text is returned as-is.
+  static const _boundedReadMaxBytes = 4 * 1024 * 1024;
+
+  /// A BOUNDED line read (gh-2415 session-handle hygiene): an explicit
+  /// open → read → close-in-`finally`, so the descriptor's lifetime is
+  /// this call and never a stream subscription's cancel/finalizer timing.
+  /// The session listing reads one or two header lines per file across
+  /// EVERY project's sessions on a long-lived host (the live orchestrator
+  /// carried 114 session-file handles); this path guarantees each read
+  /// hands its descriptor back before answering. Same semantics as the
+  /// streaming path: `\r\n` and `\n` breaks, no trailing empty line,
+  /// malformed UTF-8 → an error (not silently replaced).
+  Future<Result<List<String>, FileError>> _readTextLinesBounded(
+    String resolved,
+    int maxLines,
+  ) async {
+    RandomAccessFile? handle;
+    try {
+      handle = await File(resolved).open();
+      final bytes = <int>[];
+      var breaks = 0;
+      var total = 0;
+      while (breaks < maxLines && total < _boundedReadMaxBytes) {
+        final chunk = await handle.read(_boundedReadChunkBytes);
+        if (chunk.isEmpty) break;
+        for (final b in chunk) {
+          if (b == 0x0a) breaks++;
+        }
+        bytes.addAll(chunk);
+        total += chunk.length;
+      }
+      final text = utf8.decode(bytes);
+      var lines = text.split('\n');
+      if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
+      lines = [
+        for (final line in lines)
+          line.endsWith('\r') ? line.substring(0, line.length - 1) : line,
+      ];
+      return Ok(lines.length > maxLines ? lines.sublist(0, maxLines) : lines);
+    } on Object catch (error) {
+      return Err(_toFileError(error, resolved));
+    } finally {
+      await handle?.close();
     }
   }
 
@@ -413,7 +501,7 @@ final class LocalFileSystem
 /// callbacks receive output chunks as they arrive; timeout and cancellation
 /// kill the process. This is the v1 shell — pi's richer bash-discovery logic
 /// is deferred until a tool actually needs it.
-final class LocalShell implements Shell, BackgroundShell {
+final class LocalShell implements Shell, BackgroundShell, ShellFlavorReporting {
   /// Creates a [LocalShell].
   const LocalShell({this.diskFreeProbe = diskFreeBytes});
 
@@ -423,6 +511,11 @@ final class LocalShell implements Shell, BackgroundShell {
 
   @override
   bool get backgroundJobsSupported => true;
+
+  /// The effective shell behind this shell's `sh -c` spawns (gh-2497),
+  /// probed once per process — the bash tool's runtime guidance reads it.
+  @override
+  Future<ShellFlavor> shellFlavor() => detectShellFlavor();
 
   /// Test seam: pin the own-process-group decision before the first job of
   /// a test starts. Null = probe the host once.
@@ -710,11 +803,14 @@ final class LocalShell implements Shell, BackgroundShell {
   /// script body (with any `pkill -f <pattern>`) never lands in
   /// `/proc/<pid>/cmdline`, so a broad kill inside the script cannot match
   /// its own shell. The caller deletes the dir once the process exits.
-  /// Null on any failure → the legacy `sh -c <command>` delivery.
+  /// Null on any failure → the legacy `sh -c <command>` delivery. The dir
+  /// is created under this process's owner marker (gh-2413,
+  /// [shellCommandOwnerMarker]) so a backgrounded subshell's argv carries
+  /// proof of which harness launched it.
   static Future<Directory?> _writeGuardedScript(String command) async {
     Directory dir;
     try {
-      dir = await Directory.systemTemp.createTemp('fa_sh_cmd_');
+      dir = await Directory.systemTemp.createTemp(currentProcessOwnerMarker());
     } on Object {
       return null;
     }
@@ -733,7 +829,7 @@ final class LocalShell implements Shell, BackgroundShell {
     }
   }
 
-  static Future<(Result<Process, ExecutionError>, Directory?)> _start(
+  static Future<ResultDirectoryPair> _start(
     String command,
     ShellExecOptions? options, {
     bool ownSession = false,
@@ -764,6 +860,30 @@ final class LocalShell implements Shell, BackgroundShell {
       return (Ok<Process, ExecutionError>(process), scriptDir);
     } on Object catch (error) {
       _deleteScriptNow(scriptDir);
+      // Issue #2415: fd-table exhaustion is the environment's state — not
+      // a broken command and not a harness defect. Type it so the tool
+      // layer can retry once and the transcript carries an honest,
+      // actionable line instead of the "uncaught ProcessException"
+      // mislabel that told the model its bash tool was broken.
+      if (isFdExhaustion(error)) {
+        final limits = fdLimits();
+        final soft = limits?.soft;
+        return (
+          Err<Process, ExecutionError>(
+            ExecutionError(
+              ExecutionErrorCode.fdExhausted,
+              'fd pressure: cannot spawn "$executable" ($error)'
+              '${soft == null ? '' : ' — the process fd soft limit is $soft'}'
+              '. Not a command failure: the session is out of open file '
+              'descriptors (pipes of running bash jobs, hooks, watchers). '
+              'Wait for background jobs to settle, stop unneeded jobs, or '
+              'raise the limit (ulimit -n).',
+              cause: error,
+            ),
+          ),
+          null,
+        );
+      }
       return (
         Err<Process, ExecutionError>(
           ExecutionError(
@@ -787,7 +907,7 @@ final class LocalShell implements Shell, BackgroundShell {
   /// process-group leader — pgid == pid — so stop() can signal the whole
   /// tree and the boot sweep can recognize leftover groups. setsid execs
   /// sh in place, so the spawned pid is still the tracked one.
-  static (String, List<String>) _childCommand(
+  static StringListPair _childCommand(
     String command,
     Directory? scriptDir,
     bool ownSession,
@@ -1009,6 +1129,9 @@ final class LocalShell implements Shell, BackgroundShell {
     unawaited(token?.onCancel.then(onCancel));
 
     final exitCode = await process.exitCode;
+    // gh-2413: the survivor window's upper bound — a process that started
+    // after this call's child exited is never this call's orphan.
+    final execEnd = DateTime.now();
     // gh-1053: the timer stays ARMED after the direct child exits — an
     // orphaned descendant can hold the pipes past the child's death, and
     // this timer is what bounds the call ("≤ timeout + kill grace + drain
@@ -1058,6 +1181,8 @@ final class LocalShell implements Shell, BackgroundShell {
         ownGroup: ownGroup,
         ourPgid: LocalShell.ourPgid,
         execStart: execStart,
+        execEnd: execEnd,
+        ownerMarker: currentProcessOwnerMarker(),
         table:
             await (processDetailTableSnapshotOverride ??
                 processDetailTableSnapshot)(),
@@ -1270,6 +1395,7 @@ final class _LocalShellJob implements ShellJob, SurvivorReporting {
     unawaited(
       _process.exitCode.then((code) async {
         _exitCode = code;
+        _execEnd = DateTime.now();
         _timer?.cancel();
         // Wait for the streams to drain, but cap it so a killed process
         // cannot hang settled forever.
@@ -1340,6 +1466,8 @@ final class _LocalShellJob implements ShellJob, SurvivorReporting {
             ownGroup: _ownGroup,
             ourPgid: LocalShell.ourPgid,
             execStart: _execStart,
+            execEnd: _execEnd,
+            ownerMarker: currentProcessOwnerMarker(),
             table:
                 await (LocalShell.processDetailTableSnapshotOverride ??
                     processDetailTableSnapshot)(),
@@ -1357,6 +1485,11 @@ final class _LocalShellJob implements ShellJob, SurvivorReporting {
   /// This job's spawn moment (issue #2201): the lower bound of the
   /// orphan-window survivor scan on non-ownGroup hosts.
   final DateTime _execStart;
+
+  /// When this job's process exited (gh-2413): the UPPER bound of the
+  /// orphan-window survivor scan — nothing that started later is this
+  /// job's orphan.
+  DateTime? _execEnd;
 
   /// Survivors observed at this job's normal exit, consumed once by the
   /// registry's settle listener ([SurvivorReporting.takeSurvivors]).
@@ -1471,7 +1604,8 @@ final class LocalExecutionEnv
         BackgroundShell,
         RangedReadFileSystem,
         RenamableFileSystem,
-        ExclusiveCreateFileSystem {
+        ExclusiveCreateFileSystem,
+        ShellFlavorReporting {
   /// Creates a [LocalExecutionEnv] rooted at [cwd].
   ///
   /// A custom [shell] may be provided to swap the default [LocalShell] for a
@@ -1579,6 +1713,18 @@ final class LocalExecutionEnv
 
   @override
   bool get backgroundJobsSupported => shellSupportsBackgroundJobs(_shell);
+
+  /// gh-2497: the effective shell behind this env's `sh` spawns, reported
+  /// by the shell capability itself when it can (LocalShell does); a
+  /// swapped non-reporting shell answers the honest `unknown`.
+  @override
+  Future<ShellFlavor> shellFlavor() async {
+    final shell = _shell;
+    if (shell case final ShellFlavorReporting reporting) {
+      return reporting.shellFlavor();
+    }
+    return ShellFlavor.unknown;
+  }
 
   @override
   Future<Result<ShellJob, ExecutionError>> startShellJob(

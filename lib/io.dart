@@ -5,5 +5,8 @@
 library;
 
 export 'src/env/bash_guard_io.dart';
+export 'src/env/fd_limit_stub.dart'
+    if (dart.library.ffi) 'src/env/fd_limit_io.dart';
 export 'src/env/free_space_io.dart';
 export 'src/env/io_execution_env.dart';
+export 'src/env/shell_identity_io.dart';
