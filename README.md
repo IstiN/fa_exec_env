@@ -2,10 +2,17 @@
 
 fa execution-environment foundation: ExecutionEnv portability boundary, CancelToken, sealed exceptions (pure Dart core, io.dart entrypoint).
 
-> **Status:** scaffold — the code is being extracted from
-> [flutter_agent_harness](https://github.com/IstiN/flutter_agent_harness)
-> (issue-tracked); this repo carries the full quality-gate chain from day
-> one so the extraction PR lands on green rails.
+## Contents
+
+- `package:fa_exec_env/fa_exec_env.dart` — pure Dart: `ExecutionEnv`
+  (`FileSystem` + `Shell`), `MemoryExecutionEnv`, `CancelToken`, the sealed
+  exception hierarchy, job-log ceiling/redaction, lexical path helpers.
+- `package:fa_exec_env/io.dart` — `dart:io` implementations:
+  `LocalExecutionEnv`, `LocalShell` (with background jobs and the
+  bash-guard shims), `LocalFileSystem`.
+
+Extracted from
+[flutter_agent_harness](https://github.com/IstiN/flutter_agent_harness).
 
 ## Quality gates
 
