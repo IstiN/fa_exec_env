@@ -7,5 +7,7 @@
 - Extracted the execution-environment foundation from flutter_agent_harness:
   `ExecutionEnv`, `MemoryExecutionEnv`, `CancelToken`, exceptions, job-log
   helpers, path helpers, and the `io.dart` `LocalExecutionEnv`/`LocalShell`.
-- `pidStartSnapshot` collapses ps's padded single-digit-day whitespace so
-  it byte-matches the process-table start tag.
+- Synced with flutter_agent_harness `origin/main` (cb1c94b170): shell
+  flavor detection, fd-limit probe, process start-time parsing
+  (`process_lstart`), owner-marked survivor classification. Adds the `ffi`
+  dependency (`fd_limit_io`).

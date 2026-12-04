@@ -7,6 +7,9 @@ homepage: https://github.com/IstiN/fa_exec_env
 environment:
   sdk: '>=3.12.0 <4.0.0'
 
+dependencies:
+  ffi: ^2.1.0
+
 dev_dependencies:
   coverage: ^1.15.1
   lints: ^6.1.0

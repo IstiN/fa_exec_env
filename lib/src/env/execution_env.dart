@@ -91,6 +91,11 @@ enum FileErrorCode {
   /// The addressed path does not exist.
   notFound,
 
+  /// The target path already exists (EEXIST / ERROR_ALREADY_EXISTS) —
+  /// occupancy, not failure: exclusive-create locks read this as "the
+  /// rival holds it" (issue #2266, #2355).
+  exists,
+
   /// The operation was denied by the platform.
   permissionDenied,
 
@@ -313,6 +318,12 @@ enum ExecutionErrorCode {
 
   /// The process could not be spawned.
   spawnError,
+
+  /// The spawn failed because the process fd table is exhausted
+  /// (EMFILE/ENFILE, issue #2415). Environmental — not a command failure
+  /// and not a harness defect: the tool layer retries once and the
+  /// transcript carries the honest fd-pressure text.
+  fdExhausted,
 
   /// An output callback threw.
   callbackError,
@@ -619,6 +630,45 @@ abstract interface class SurvivorReporting {
   /// The survivors observed at this job's exit, consuming the buffer
   /// (exactly-once). Empty when the exit path reported none.
   List<ShellSurvivor> takeSurvivors();
+}
+
+/// What `sh -c` actually runs on this host (gh-2497).
+///
+/// The harness spawn contract is `sh -c` everywhere POSIX, but the binary
+/// behind `sh` differs per host: dash on Debian/Ubuntu runners, busybox
+/// ash on Alpine, bash in POSIX mode on macOS. The same command text
+/// therefore behaves differently across hosts — `[[ ]]`, arrays, process
+/// substitution and `==` in `[ ]` fail on dash with `[[: not found` /
+/// `Syntax error: "(" unexpected` / `Bad substitution` — and the agent
+/// has no way to know which world it is in.
+enum ShellFlavor {
+  /// bash behind `sh` (macOS `/bin/sh`, some distros): bashisms mostly
+  /// work, subtle POSIX-mode differences remain.
+  bash,
+
+  /// dash (Debian/Ubuntu `/bin/sh`): POSIX only — no `[[ ]]`, arrays,
+  /// `<( )`, `==` in `[ ]`.
+  dash,
+
+  /// busybox ash (Alpine): POSIX only, the same limits as dash.
+  busybox,
+
+  /// Unidentified (probe failed, unusual shell) — guidance stays silent
+  /// rather than teach a guess.
+  unknown,
+}
+
+/// Optional [Shell] capability (gh-2497): identifies the effective shell
+/// behind the `sh -c` spawn contract, so the bash tool can teach the agent
+/// the actual environment instead of letting it discover dash by failure.
+/// Environments that cannot identify their shell never implement this;
+/// decorators forward through the `ForwardingShellFlavorReporting` mixin —
+/// wrapping never fakes the capability. `unknown` is the honest answer,
+/// never a guess.
+abstract interface class ShellFlavorReporting {
+  /// The shell flavor `sh -c` resolves to on this host. Memoized by the
+  /// implementation; safe to await repeatedly.
+  Future<ShellFlavor> shellFlavor();
 }
 
 /// Filesystem and process execution environment used by the harness.
